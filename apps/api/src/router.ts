@@ -2,12 +2,8 @@ import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
 import { z } from "zod";
 
-import type {
-  DecideLoanApplicationInput,
-  LoanApplicationRecord,
-  LoanApplicationView,
-  RequestContext,
-} from "./domain.js";
+import { DecisionRuleError, planDecision } from "./decision-policy.js";
+import type { LoanApplicationRecord, LoanApplicationView, RequestContext } from "./domain.js";
 
 const t = initTRPC.context<RequestContext>().create({ transformer: superjson });
 
@@ -18,18 +14,19 @@ const protectedProcedure = t.procedure.use(async ({ ctx, next }) => {
   return next({ ctx: { ...ctx, session: ctx.session } });
 });
 
+/** Only a session user whose role is exactly UNDERWRITER may record a decision. */
 export const underwriterProcedure = protectedProcedure.use(async ({ ctx, next }) => {
-  if (!ctx.session.user.role) {
-    throw new TRPCError({ code: "FORBIDDEN" });
+  if (ctx.session.user.role !== "UNDERWRITER") {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Only underwriters can record decisions" });
   }
   return next({ ctx });
 });
 
 export const decideLoanApplicationSchema = z.object({
   applicationId: z.string().min(1),
-  decision: z.enum(["APPROVED", "REJECTED"]),
-  approvedAmountMinor: z.number().optional(),
-  reason: z.string().min(1),
+  decision: z.enum(["APPROVED", "CONFIRMED", "REJECTED"]),
+  approvedAmountMinor: z.number().int().positive().optional(),
+  reason: z.string().trim().min(1, "A reason is required"),
 });
 
 function toView(application: LoanApplicationRecord): LoanApplicationView {
@@ -38,6 +35,7 @@ function toView(application: LoanApplicationRecord): LoanApplicationView {
     status: application.status,
     requestedAmountMinor: application.requestedAmountMinor,
     approvedAmountMinor: application.approvedAmountMinor,
+    proposedByUserId: application.proposedByUserId,
     customer: {
       fullName: application.customer.fullName,
       lastName: application.customer.lastName,
@@ -55,11 +53,15 @@ export const appRouter = t.router({
       return applications.map(toView);
     }),
 
-    delete: t.procedure
+    delete: protectedProcedure
       .input(z.object({ applicationId: z.string().min(1) }))
       .mutation(async ({ ctx, input }) => {
-        const application = await ctx.repository.deleteApplication(input.applicationId);
-        return toView(application);
+        try {
+          const application = await ctx.repository.deleteApplication(input.applicationId);
+          return toView(application);
+        } catch {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Application not found" });
+        }
       }),
 
     getForReview: protectedProcedure
@@ -75,74 +77,94 @@ export const appRouter = t.router({
     decide: underwriterProcedure
       .input(decideLoanApplicationSchema)
       .mutation(async ({ ctx, input }) => {
+        const application = await ctx.repository.findApplication(input.applicationId);
+        if (!application) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Application not found" });
+        }
+
+        let plan;
         try {
-          const application = await ctx.repository.findApplication(input.applicationId);
-          if (!application) {
-            throw new TRPCError({ code: "NOT_FOUND", message: "Application not found" });
-          }
-
-          ctx.logger.info(
-            { input, application, user: ctx.session.user },
-            "Processing loan decision",
-          );
-
-          if (application.status !== "PENDING_REVIEW") {
-            throw new TRPCError({ code: "CONFLICT", message: "Application already decided" });
-          }
-
-          validateBusinessRules(application, input);
-
-          const updated = await ctx.repository.updateApplication(
-            application.id,
-            input.decision,
-            input.approvedAmountMinor ?? null,
-          );
-
-          await ctx.repository.createAudit({
-            applicationId: application.id,
-            actorId: ctx.session.user.id,
-            previousStatus: application.status,
-            newStatus: input.decision,
-            approvedAmountMinor: input.approvedAmountMinor ?? null,
+          plan = planDecision({
+            action: input.decision,
+            application,
+            actor: ctx.session.user,
+            approvedAmountMinor: input.approvedAmountMinor,
             reason: input.reason,
           });
+        } catch (error) {
+          if (error instanceof DecisionRuleError) {
+            throw new TRPCError({ code: error.code, message: error.message });
+          }
+          throw error;
+        }
 
-          const response = {
-            applicationId: updated.id,
-            status: input.decision,
-            approvedAmountMinor: updated.approvedAmountMinor,
-          };
-
-          return response;
-        } catch {
+        let result;
+        try {
+          result = await ctx.repository.applyDecision({
+            applicationId: application.id,
+            expectedStatus: plan.expectedStatus,
+            newStatus: plan.newStatus,
+            approvedAmountMinor: plan.approvedAmountMinor,
+            proposedByUserId: plan.proposedByUserId,
+            audit: {
+              applicationId: application.id,
+              actorId: ctx.session.user.id,
+              previousStatus: plan.expectedStatus,
+              newStatus: plan.newStatus,
+              decisionType: plan.decisionType,
+              approvedAmountMinor: plan.approvedAmountMinor,
+              reason: input.reason,
+            },
+          });
+        } catch (error) {
+          ctx.logger.warn(
+            { applicationId: application.id, error: error instanceof Error ? error.message : String(error) },
+            "Loan decision write failed",
+          );
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
-            message: "Decision failed",
+            message: "Could not record the decision. Please try again.",
           });
         }
+
+        if (result.outcome === "conflict") {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "This application was already decided by someone else",
+          });
+        }
+
+        try {
+          await ctx.notifier.send({ applicationId: application.id, type: plan.notification });
+        } catch (error) {
+          ctx.logger.warn(
+            {
+              applicationId: application.id,
+              notificationType: plan.notification,
+              error: error instanceof Error ? error.message : String(error),
+            },
+            "Loan notification delivery failed",
+          );
+        }
+
+        ctx.logger.info(
+          {
+            applicationId: application.id,
+            actorId: ctx.session.user.id,
+            fromStatus: plan.expectedStatus,
+            toStatus: plan.newStatus,
+            decisionType: plan.decisionType,
+          },
+          "Loan decision recorded",
+        );
+
+        return {
+          applicationId: result.application.id,
+          status: result.application.status,
+          approvedAmountMinor: result.application.approvedAmountMinor,
+        };
       }),
   }),
 });
-
-function validateBusinessRules(
-  application: LoanApplicationRecord,
-  input: DecideLoanApplicationInput,
-): void {
-  if (!input.reason.trim()) {
-    throw new TRPCError({ code: "BAD_REQUEST", message: "A reason is required" });
-  }
-
-  if (input.decision === "APPROVED") {
-    if (
-      input.approvedAmountMinor === undefined ||
-      !Number.isInteger(input.approvedAmountMinor) ||
-      input.approvedAmountMinor > application.requestedAmountMinor
-    ) {
-      throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid approved amount" });
-    }
-  } else if (input.approvedAmountMinor !== undefined) {
-    throw new TRPCError({ code: "BAD_REQUEST", message: "Rejection cannot have an amount" });
-  }
-}
 
 export type AppRouter = typeof appRouter;

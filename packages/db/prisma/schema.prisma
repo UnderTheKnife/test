@@ -14,16 +14,24 @@ enum UserRole {
 
 enum LoanApplicationStatus {
   PENDING_REVIEW
+  PENDING_CONFIRMATION
   APPROVED
   REJECTED
 }
 
+enum LoanDecisionType {
+  INITIAL_APPROVAL
+  CONFIRMATION
+  REJECTION
+}
+
 model User {
-  id        String              @id
-  name      String
-  role      UserRole
-  decisions LoanDecisionAudit[]
-  createdAt DateTime            @default(now())
+  id                 String              @id
+  name               String
+  role               UserRole
+  decisions          LoanDecisionAudit[]
+  proposedApprovals  LoanApplication[]   @relation("ProposedBy")
+  createdAt          DateTime            @default(now())
 }
 
 model LoanApplication {
@@ -31,6 +39,10 @@ model LoanApplication {
   status               LoanApplicationStatus @default(PENDING_REVIEW)
   requestedAmountMinor Int
   approvedAmountMinor  Int?
+  // Underwriter who proposed a high-value approval currently awaiting
+  // confirmation. Never set for low-value approvals or rejections.
+  proposedByUserId     String?
+  proposedBy           User?                 @relation("ProposedBy", fields: [proposedByUserId], references: [id])
   customerFullName     String
   customerLastName     String
   customerGender       String
@@ -42,6 +54,8 @@ model LoanApplication {
   createdAt            DateTime              @default(now())
   updatedAt            DateTime              @updatedAt
   decisions            LoanDecisionAudit[]
+
+  @@index([proposedByUserId])
 }
 
 model LoanDecisionAudit {
@@ -50,6 +64,7 @@ model LoanDecisionAudit {
   actorId             String
   previousStatus      LoanApplicationStatus
   newStatus           LoanApplicationStatus
+  decisionType        LoanDecisionType
   approvedAmountMinor Int?
   reason              String
   createdAt           DateTime              @default(now())
