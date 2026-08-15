@@ -1,13 +1,14 @@
-import {
+import type {
   LoanApplicationStatus as PrismaLoanApplicationStatus,
-  type PrismaClient,
+  LoanDecisionType as PrismaLoanDecisionType,
+  PrismaClient,
 } from "@loan-review/db";
 
 import type {
-  AuditRecordInput,
+  ApplyDecisionInput,
+  DecisionWriteResult,
   LoanApplicationRecord,
   LoanApplicationStatus,
-  LoanDecision,
   LoanRepository,
 } from "./domain.js";
 
@@ -16,6 +17,7 @@ function toRecord(application: {
   status: PrismaLoanApplicationStatus;
   requestedAmountMinor: number;
   approvedAmountMinor: number | null;
+  proposedByUserId: string | null;
   customerFullName: string;
   customerLastName: string;
   customerGender: string;
@@ -30,6 +32,7 @@ function toRecord(application: {
     status: application.status as LoanApplicationStatus,
     requestedAmountMinor: application.requestedAmountMinor,
     approvedAmountMinor: application.approvedAmountMinor,
+    proposedByUserId: application.proposedByUserId,
     customer: {
       fullName: application.customerFullName,
       lastName: application.customerLastName,
@@ -63,34 +66,52 @@ export class PrismaLoanRepository implements LoanRepository {
     return toRecord(application);
   }
 
-  async updateApplication(
-    id: string,
-    decision: LoanDecision,
-    approvedAmountMinor: number | null,
-  ): Promise<LoanApplicationRecord> {
-    const application = await this.client.loanApplication.update({
-      where: { id },
-      data: {
-        status:
-          decision === "APPROVED"
-            ? PrismaLoanApplicationStatus.APPROVED
-            : PrismaLoanApplicationStatus.REJECTED,
-        approvedAmountMinor,
-      },
-    });
-    return toRecord(application);
-  }
+  /**
+   * Performs the status transition and the audit insert as one atomic unit.
+   * The `updateMany` predicate includes both `id` and `status`: under
+   * PostgreSQL's default READ COMMITTED isolation, a concurrent transaction
+   * that locked the same row first will cause this statement to wait, then
+   * re-evaluate its WHERE clause against the post-commit row — so if the
+   * status has already moved on, this update matches zero rows instead of
+   * clobbering the other writer's result. That zero-row case is reported as
+   * `"conflict"` rather than thrown, so the caller can turn it into a clean
+   * client error.
+   */
+  async applyDecision(input: ApplyDecisionInput): Promise<DecisionWriteResult> {
+    return this.client.$transaction(async (tx) => {
+      const updateResult = await tx.loanApplication.updateMany({
+        where: {
+          id: input.applicationId,
+          status: input.expectedStatus as PrismaLoanApplicationStatus,
+        },
+        data: {
+          status: input.newStatus as PrismaLoanApplicationStatus,
+          approvedAmountMinor: input.approvedAmountMinor,
+          proposedByUserId: input.proposedByUserId,
+        },
+      });
 
-  async createAudit(input: AuditRecordInput): Promise<void> {
-    await this.client.loanDecisionAudit.create({
-      data: {
-        applicationId: input.applicationId,
-        actorId: input.actorId,
-        previousStatus: input.previousStatus as PrismaLoanApplicationStatus,
-        newStatus: input.newStatus as PrismaLoanApplicationStatus,
-        approvedAmountMinor: input.approvedAmountMinor,
-        reason: input.reason,
-      },
+      if (updateResult.count === 0) {
+        return { outcome: "conflict" } as const;
+      }
+
+      await tx.loanDecisionAudit.create({
+        data: {
+          applicationId: input.audit.applicationId,
+          actorId: input.audit.actorId,
+          previousStatus: input.audit.previousStatus as PrismaLoanApplicationStatus,
+          newStatus: input.audit.newStatus as PrismaLoanApplicationStatus,
+          decisionType: input.audit.decisionType as PrismaLoanDecisionType,
+          approvedAmountMinor: input.audit.approvedAmountMinor,
+          reason: input.audit.reason,
+        },
+      });
+
+      const application = await tx.loanApplication.findUniqueOrThrow({
+        where: { id: input.applicationId },
+      });
+
+      return { outcome: "applied", application: toRecord(application) } as const;
     });
   }
 }

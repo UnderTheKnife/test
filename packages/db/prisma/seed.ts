@@ -98,6 +98,37 @@ async function main() {
       monthlyIncomeMinor: 600_000,
     },
   });
+
+  // A high-value approval already proposed by user-underwriter-1 and
+  // awaiting confirmation by a different underwriter. Useful for exercising
+  // the confirmation and self-confirmation-blocked paths without first
+  // performing an initial decision.
+  await prisma.loanApplication.upsert({
+    where: { id: "app-pending-confirmation" },
+    update: {
+      status: LoanApplicationStatus.PENDING_CONFIRMATION,
+      approvedAmountMinor: 1_500_000,
+      proposedByUserId: "user-underwriter-1",
+      customerLastName: "Fixture",
+      customerGender: "FEMALE",
+      customerTaxId: "TAX-PENDING-CONFIRMATION",
+    },
+    create: {
+      id: "app-pending-confirmation",
+      status: LoanApplicationStatus.PENDING_CONFIRMATION,
+      requestedAmountMinor: 1_500_000,
+      approvedAmountMinor: 1_500_000,
+      proposedByUserId: "user-underwriter-1",
+      customerFullName: "Pending Confirmation Fixture",
+      customerLastName: "Fixture",
+      customerGender: "FEMALE",
+      customerTaxId: "TAX-PENDING-CONFIRMATION",
+      customerEmail: "pending-confirmation@example.test",
+      customerPhone: "+380500000004",
+      customerNationalId: "ID-PENDING-CONFIRMATION",
+      monthlyIncomeMinor: 450_000,
+    },
+  });
 }
 
 main()
